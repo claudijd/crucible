@@ -69,6 +69,36 @@ pub fn greedy_set_cover(edges_per_input: &[HashSet<u64>]) -> CminResult {
     }
 }
 
+/// Coverage-free corpus reduction for non-instrumented (host-tier) harnesses.
+///
+/// [`greedy_set_cover`] preserves coverage, but a harness that executes no
+/// instrumented program produces zero edges for every input, so set-cover would
+/// select nothing and empty the corpus. That is never a valid outcome for a
+/// non-empty corpus: it makes the orchestrator's corpus-merge step fail, and an
+/// in-place merge would delete every file.
+///
+/// When there is no coverage to minimize against, reduce by *content* instead:
+/// keep the first occurrence of each distinct input (dropping byte-identical
+/// duplicates) up to `cap` inputs. Pass `content_hashes` smallest-input-first so
+/// the cap retains the smallest representatives.
+///
+/// Returns the indices (into `content_hashes`) of the inputs to keep. Given a
+/// non-empty input and `cap >= 1`, the result is always non-empty and no larger
+/// than the input — the two invariants the merge step relies on.
+pub fn dedup_and_cap(content_hashes: &[u64], cap: usize) -> Vec<usize> {
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut kept: Vec<usize> = Vec::new();
+    for (idx, &hash) in content_hashes.iter().enumerate() {
+        if kept.len() >= cap {
+            break;
+        }
+        if seen.insert(hash) {
+            kept.push(idx);
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +106,47 @@ mod tests {
     /// Helper: create a HashSet from a slice.
     fn edges(vals: &[u64]) -> HashSet<u64> {
         vals.iter().copied().collect()
+    }
+
+    // =================================================================
+    // dedup_and_cap — coverage-free reduction (host-tier harnesses)
+    // =================================================================
+
+    #[test]
+    fn dedup_and_cap_empty_input_is_empty() {
+        assert!(dedup_and_cap(&[], 512).is_empty());
+    }
+
+    #[test]
+    fn dedup_and_cap_nonempty_input_never_empties() {
+        // The core invariant: a non-empty corpus is never reduced to zero.
+        assert_eq!(dedup_and_cap(&[7], 512), vec![0]);
+        assert_eq!(dedup_and_cap(&[7, 7, 7], 512), vec![0]); // all duplicates -> keep one
+    }
+
+    #[test]
+    fn dedup_and_cap_drops_byte_identical_duplicates() {
+        // hashes: a,b,a,c,b -> keep first occurrences only: indices 0,1,3
+        assert_eq!(dedup_and_cap(&[10, 20, 10, 30, 20], 512), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn dedup_and_cap_all_distinct_under_cap_keeps_all() {
+        assert_eq!(dedup_and_cap(&[1, 2, 3, 4], 512), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn dedup_and_cap_caps_and_prefers_earlier() {
+        // All distinct, cap below count: keep the first `cap` (smallest-first).
+        assert_eq!(dedup_and_cap(&[1, 2, 3, 4, 5], 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn dedup_and_cap_result_never_grows_and_dedup_precedes_cap() {
+        // 6 inputs, 4 distinct, cap 2 -> exactly 2 kept (<= input length).
+        let out = dedup_and_cap(&[1, 1, 2, 2, 3, 4], 2);
+        assert_eq!(out, vec![0, 2]);
+        assert!(out.len() <= 6);
     }
 
     // =================================================================

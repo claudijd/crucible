@@ -152,10 +152,37 @@ pub fn cmin_mode(
             eprintln!("[CMIN] Phase 2: Computing minimum corpus...");
 
             let cmin_result = crucible_fuzzer::cmin::greedy_set_cover(&edges_per_input);
-            let selected = cmin_result.selected;
+
+            // A harness that executes no instrumented program (host-tier / pure
+            // math) produces zero edges for every input, so `all_edges` is empty
+            // and set-cover selects nothing — which would empty the corpus (and,
+            // in in-place mode below, delete every file). There is no coverage to
+            // preserve, so fall back to coverage-free reduction: drop byte-identical
+            // duplicates and cap the retained set (smallest-first — `input_files`
+            // is size-sorted). This never yields an empty corpus for a non-empty
+            // input and never grows it, so the orchestrator's corpus-merge step
+            // sees a valid (possibly unchanged) result instead of a hard failure.
+            let (selected, input_paths) = if all_edges.is_empty() {
+                const HOST_CORPUS_CAP: usize = 512;
+                eprintln!("[CMIN] No coverage signal (non-instrumented harness) — \
+                    reducing by content dedup + cap({}) instead of coverage set-cover", HOST_CORPUS_CAP);
+                let hashes: Vec<u64> = input_files.iter().map(|p| {
+                    use std::hash::{Hash, Hasher};
+                    let bytes = std::fs::read(p).unwrap_or_default();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut h);
+                    h.finish()
+                }).collect();
+                let keep = crucible_fuzzer::cmin::dedup_and_cap(&hashes, HOST_CORPUS_CAP);
+                let kept_paths: Vec<std::path::PathBuf> =
+                    keep.iter().map(|&i| input_files[i].clone()).collect();
+                ((0..kept_paths.len()).collect::<Vec<usize>>(), kept_paths)
+            } else {
+                (cmin_result.selected, input_paths)
+            };
 
             eprintln!("[CMIN] Selected {} inputs (reduced from {})",
-                selected.len(), edges_per_input.len());
+                selected.len(), input_files.len());
 
             // Phase 3: Copy selected inputs to output directory
             if corpus_out != corpus_dir {
@@ -255,6 +282,25 @@ mod tests {
         assert!(
             output.contains("corpus_in_dir"),
             "should require corpus input dir"
+        );
+    }
+
+    #[test]
+    fn cmin_mode_has_zero_coverage_fallback() {
+        // A non-instrumented (host-tier) harness reports no edges, so the
+        // generated cmin must fall back to content dedup + cap instead of
+        // emptying the corpus via set-cover. Assert the fallback is emitted.
+        let mod_name = format_ident!("__fuzz_mod");
+        let fixture = format_ident!("TestFixture");
+        let fn_name = format_ident!("test_fn");
+        let output = ts(cmin_mode(&mod_name, &fixture, &fn_name, &[], &[]));
+        assert!(
+            output.contains("dedup_and_cap"),
+            "should fall back to content dedup + cap when there is no coverage"
+        );
+        assert!(
+            output.contains("all_edges . is_empty ()"),
+            "fallback must be gated on the no-coverage (all_edges empty) case"
         );
     }
 
